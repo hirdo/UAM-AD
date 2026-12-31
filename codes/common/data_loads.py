@@ -25,7 +25,46 @@ def load_sessions(data_dir, **keywds):  # both log and kpi
     # Load val.pkl if present (unseen normal windows for threshold estimation)
     val_pkl_path = os.path.join(data_dir, "val.pkl")
     val = pickle.load(open(val_pkl_path, "rb")) if os.path.exists(val_pkl_path) else {}
+    if keywds["dataset"] == "sn" or keywds["dataset"].startswith("rcaeval_"):
+        normalize_trace(train, unlabel, val, test, keywds["dataset"])
     return train, unlabel, val, test
+
+TRACE_CLIP = 10.0
+
+def normalize_trace(train, unlabel, val, test, dataset):
+    """The one recipe of the trace node features for every dataset. Reference = the normal training samples (RCAEval: those of the same run).
+      call_count, avg_dur, max_dur: divided by the largest reference value (over all services);
+      latency_dev: z-score of avg_dur against the mean and std of the same service in the reference;
+      then every feature is clipped to [-TRACE_CLIP, TRACE_CLIP]. error_rate and root_rate are already shares in [0, 1].
+    The pkls keep their own units (the competitors read them too). Those units cancel in the division: seconds (SN), share of the run
+    maximum (RCAEval). Only SN's call_count, stored as log1p(n) / 10, has to be turned back into n first."""
+    is_sn = dataset == "sn"
+    run_of = (lambda k: "") if is_sn else (lambda k: k.rsplit("_", 1)[0])   # RCAEval id = <service>_<fault>_<run>_<second>
+
+    def raw(sample):
+        x = np.array(sample["trace_node_features"], dtype=np.float64)
+        if is_sn:
+            x[:, 0] = np.expm1(10 * x[:, 0])
+        return x
+
+    reference = {}
+    for k, s in {**train, **unlabel}.items():
+        if s["label"] == 0:
+            reference.setdefault(run_of(k), []).append(raw(s))
+    stats = {}
+    for run, xs in reference.items():
+        x = np.stack(xs)                                    # [samples, services, 6]
+        top = x[:, :, :3].max(axis=(0, 1))
+        top[top == 0] = 1.0                                 # a run without trace data
+        avg = x[:, :, 1] / top[1]
+        stats[run] = top, avg.mean(axis=0), avg.std(axis=0) + 1e-6
+    for split in (train, unlabel, val, test):
+        for k, s in split.items():
+            top, mean, std = stats[run_of(k)]
+            x = raw(s)
+            x[:, :3] /= top
+            x[:, 5] = (x[:, 1] - mean) / std
+            s["trace_node_features"] = np.clip(x, -TRACE_CLIP, TRACE_CLIP).astype(np.float32)
 
 def call_graph(adj):
     """The one graph recipe of every dataset: 0/1, undirected, diagonal 1. The RCAEval pkls store directed call
