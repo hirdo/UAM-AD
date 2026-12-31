@@ -492,10 +492,18 @@ class MultiModel(nn.Module):
         # Base decoder: log+KPI only (fused_modal 2H → H → kpi_c+log_c)
         # Khi open_trace=True, nhánh trace được cộng qua residual-gated head (CHANGE 8).
         H = kwargs["hidden_size"]
+        # CHANGE 11: trace_fusion="concat" -- ONE decoder y = Dec([fm, ZV, ZV_async]), no gate,
+        #   L_sync and L_async added with weight 1. The two GATs of each trace branch stay as they
+        #   are: encoder.trace_encoder learns only from the log+KPI error, trace_model.encoder only
+        #   from the trace error. "gated" (default) = CHANGE 8/9, unchanged. Without any trace
+        #   branch (UAC-AD) both values give the same model.
+        n_branch = int(self.open_trace) + int(kwargs.get("open_async_trace", False))
+        self.no_gate = kwargs.get("trace_fusion", "gated") == "concat" and n_branch > 0
+        dec_in, dec_hidden = ((2 + n_branch) * H, 2 * H) if self.no_gate else (2 * H, H)
         self.fuse_decoder = nn.Sequential(
-            nn.Linear(2 * H, H),
+            nn.Linear(dec_in, dec_hidden),
             nn.ReLU(),
-            nn.Linear(H, self.kpi_c + self.log_c),
+            nn.Linear(dec_hidden, self.kpi_c + self.log_c),
         )
 
         if kwargs["criterion"] == "l1":
@@ -526,6 +534,7 @@ class MultiModel(nn.Module):
         self.open_async_trace = kwargs.get("open_async_trace", False)
         if self.open_async_trace:
             self.async_trace_model = AsyncTraceModel(device, **kwargs)
+        if self.open_async_trace and not self.no_gate:
             self.async_trace_gate = nn.Sequential(
                 nn.Linear(6, 16), nn.ReLU(),
                 nn.Linear(16, 1),
@@ -540,7 +549,7 @@ class MultiModel(nn.Module):
         # Δ-head zero-init + L1 trên g → khởi điểm chính xác bằng baseline log+KPI;
         # gate chỉ mở khi có gradient ủng hộ (trace thực sự giảm reconstruction loss).
         self.gate_lambda = float(kwargs.get("gate_lambda", 0.01))
-        if self.open_trace:
+        if self.open_trace and not self.no_gate:
             # Δ-head: nhận cat([fm, ZV]) = 3H, zero-init lớp cuối để khởi điểm Δ≈0
             # (with the async branch: cat([fm, ZV, ZV_async]) = 4H -- same head, wider input)
             self.delta_head = nn.Sequential(
@@ -676,7 +685,7 @@ class MultiModel(nn.Module):
         #   y = fuse_decoder(fm) + g * delta_head(cat[fm, zv])
         # Δ-head zero-init + bias gate âm → khởi điểm y ≡ baseline log+KPI.
         gate_g = None
-        if self.open_trace and ZV is not None and trace_nodes is not None:
+        if self.open_trace and ZV is not None and trace_nodes is not None and not self.no_gate:
             q_feats = self._trace_quality_feats(trace_nodes, trace_adj)   # [B,W,6]
             gate_g  = torch.sigmoid(self.trace_gate(q_feats))             # [B,W,1] ∈ (0,1)
 
@@ -685,11 +694,14 @@ class MultiModel(nn.Module):
         # trace_adj, and _trace_quality_feats above never reads the async
         # tensors) — this is what keeps the two branches from cross-talking.
         gate_g_async = None
-        if has_async_input:
+        if has_async_input and not self.no_gate:
             q_feats_async = self._async_trace_quality_feats(async_trace_nodes, async_msg_count_adj)  # [B,W,6]
             gate_g_async  = torch.sigmoid(self.async_trace_gate(q_feats_async))                    # [B,W,1]
 
         def _decode(fm, zv, zv_async=None):
+            if self.no_gate:                                              # CHANGE 11
+                parts = [fm] + ([zv] if self.open_trace else []) + ([zv_async] if self.open_async_trace else [])
+                return self.fuse_decoder(torch.cat(parts, dim=-1))        # [B,W,kpi_c+log_c]
             y = self.fuse_decoder(fm)                                     # [B,W,kpi_c+log_c]
             if zv is not None and gate_g is not None:
                 parts = [fm, zv]
@@ -747,9 +759,13 @@ class MultiModel(nn.Module):
 
             # Residual form: log_kpi_loss đã PHẢN ÁNH ảnh hưởng của gate (decoder output dùng g*Δ).
             # Thêm phần gated của trace_d + L1 regularizer để gate mặc định đóng.
-            g2d = gate_g.squeeze(-1)                         # [B,W]
-            fusion_loss = log_kpi_loss + g2d * trace_d + self.gate_lambda * g2d
-            loss        = loss + (g2d * trace_dis).mean() + self.gate_lambda * g2d.mean()
+            if self.no_gate:                                 # CHANGE 11: weight 1, no gate
+                fusion_loss = log_kpi_loss + trace_d
+                loss        = loss + trace_dis.mean()
+            else:
+                g2d = gate_g.squeeze(-1)                     # [B,W]
+                fusion_loss = log_kpi_loss + g2d * trace_d + self.gate_lambda * g2d
+                loss        = loss + (g2d * trace_dis).mean() + self.gate_lambda * g2d.mean()
         else:
             fusion_loss = log_kpi_loss
 
@@ -785,9 +801,13 @@ class MultiModel(nn.Module):
             # and order parts separately -- see BaseModel.evaluate_norm_sum.)
             trace_dis_async_total = trace_dis_async_count if trace_dis_async_order is None else trace_dis_async_count + trace_dis_async_order
             trace_d_async = trace_dis_async_total * self.expand_anomaly_gap(trace_dis_async_total)
-            g2d_async = gate_g_async.squeeze(-1)                          # [B,W]
-            fusion_loss = fusion_loss + g2d_async * trace_d_async + self.gate_lambda * g2d_async
-            loss        = loss + (g2d_async * trace_dis_async_total).mean() + self.gate_lambda * g2d_async.mean()
+            if self.no_gate:                                              # CHANGE 11: weight 1, no gate
+                fusion_loss = fusion_loss + trace_d_async
+                loss        = loss + trace_dis_async_total.mean()
+            else:
+                g2d_async = gate_g_async.squeeze(-1)                      # [B,W]
+                fusion_loss = fusion_loss + g2d_async * trace_d_async + self.gate_lambda * g2d_async
+                loss        = loss + (g2d_async * trace_dis_async_total).mean() + self.gate_lambda * g2d_async.mean()
 
         # ── Contrastive loss ────────────────────────────────────────────────────
         if flag:

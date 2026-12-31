@@ -105,7 +105,7 @@ parser.add_argument("--score_rule", default="raw_sum", choices=["raw_sum", "norm
                     help="raw_sum (default, original behaviour): anomaly score = fusion_loss, threshold = "
                          "val percentile of it. norm_sum: one fused score, but log_kpi_loss / trace_dis / "
                          "trace_dis_async_count (those present) are each standardised with normal-only val "
-                         "statistics, z=max(0,(T-median)/(p95-median)), before being summed; threshold = "
+                         "statistics, z=max(0,(T-median)/IQR), before being summed; threshold = "
                          "val percentile of the sum. Replaces the primary f1/pc/rc/auroc/auprc "
                          "(raw numbers kept as raw_sum_*). Use it for BOTH the sync-only and the "
                          "sync+async run of a comparison.")
@@ -116,6 +116,9 @@ parser.add_argument("--async_order", default=None, type=str2bool,
 parser.add_argument("--async_gate_init_bias", default=0.0, type=float,
                     help="Initial bias of the async gate's sigmoid (0.0 -> g_async = 0.5). The async gate "
                          "only weights the async autoencoder's training loss.")
+parser.add_argument("--trace_fusion", default="gated", choices=["gated", "concat"],
+                    help="gated (default): residual-gated decoder. concat: one decoder over the "
+                         "concatenation, no gate (CHANGE 11 in fuse_v3.py).")
 parser.add_argument("--gate_lambda", default=0.01, type=float,
                     help="L1 regularizer on residual-gated trace gate g (auto-applied when open_trace=True).")
 parser.add_argument("--gate_delta_lr_mult", default=1.0, type=float,

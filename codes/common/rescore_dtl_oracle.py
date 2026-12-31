@@ -63,8 +63,6 @@ def run_py_args(name, fc, seed, pre_model, result_dir):
 def rebuild(b, val, test, val_percentile):
     """norm_sum of the repo on the score components; returns its metrics and the oracle F1 of the final test score."""
     class Stub:
-        ERR_Z_ONE = b.BaseModel.ERR_Z_ONE
-
         def __init__(self):
             self.val_percentile = val_percentile
 

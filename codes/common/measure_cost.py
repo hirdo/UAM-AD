@@ -8,7 +8,7 @@ The data are loaded and the network built BEFORE the clock starts; RSS (Windows 
   delta MB  = peak RSS during inference - RSS before it (what the inference itself adds); the absolute peak is reported too.
   params    = parameters of the network used at inference (UAM-AD/UAC-AD: the generator only, no GAN discriminator; OrEdge: its whole module, whose forward always
               runs the reconstruction branch; AnoFusion: the network, not the mutual-information matrices, which are data).
-UAM-AD and UAC-AD load their stored item-8 checkpoint (seed 0) through run.py --pre_model, with BaseModel.evaluate replaced by the timed forward loop.
+UAM-AD and UAC-AD load their stored checkpoint (seed 0) through run.py --pre_model, with BaseModel.evaluate replaced by the timed forward loop.
 ART, AnoFusion, Eadro and OrEdge stored no checkpoint in item 9, so their networks are built with the runner's own code and left at their initial weights:
 inference time and memory do not depend on the weight values (they depend on the shapes), but this is NOT a trained model's output.
 
@@ -32,7 +32,8 @@ CODES = os.path.dirname(HERE)
 DATA = os.path.join(os.path.dirname(CODES), "data")
 COMP = os.path.join(CODES, "competitors")
 OUT = r"D:\ClaudeWork\phase3\cost"
-ITEM8 = r"D:\ClaudeWork\phase3\item8"
+ITEM8 = r"D:\ClaudeWork\phase3\item8"              # UAC-AD checkpoints
+UAMAD = r"D:\ClaudeWork\phase3\v10\train"        # UAM-AD checkpoints of run_v10.py
 MODELS = ["uacad", "uamad", "anofusion", "art", "eadro", "oredge"]
 BS = 128
 
@@ -314,7 +315,7 @@ def worker_ours(a):
     import rescore_item10 as RS
     ns, _, _ = RS.DATASETS[a.dataset]
     scen = a.test[len("test_"):]
-    ck = RS.checkpoint_dir(ITEM8, a.dataset, a.model, scen, 0)
+    ck = RS.checkpoint_dir(a.uamad, a.dataset, "uamad", "", 0) if a.model == "uamad" else RS.checkpoint_dir(ITEM8, a.dataset, a.model, scen, 0)
     test_pkl = os.path.join(DATA, "sn", "scenarios", sn_test_stem(scen) + ".pkl") if a.dataset == "sn" else os.path.join(DATA, a.dataset, a.test + ".pkl")
     tmp = os.path.join(a.out, "_tmp", a.dataset, a.model)
     args = RS.run_py_args(a.dataset, ns, test_pkl, tmp, os.path.join(ck, "model.ckpt")) + ["--gpu", "false", "--gpu_device", "-1", "--batch_size", str(BS)]   # run.py sets CUDA_VISIBLE_DEVICES from --gpu_device itself
@@ -354,7 +355,8 @@ def orchestrate(a):
                 continue
             env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONIOENCODING="utf-8")
             lim = dict(x.split("=") for x in a.limits).get(m, "0")
-            cmd = [sys.executable, os.path.abspath(__file__), "--model", m, "--dataset", ds, "--test", test, "--out", a.out, "--limit", lim, "--repeat", str(a.repeat)]
+            cmd = [sys.executable, os.path.abspath(__file__), "--model", m, "--dataset", ds, "--test", test, "--out", a.out, "--limit", lim, "--repeat", str(a.repeat),
+                   "--uamad", a.uamad]
             t0 = time.time()
             log.write(f"{time.strftime('%m-%d %H:%M:%S')} START {ds} {test} {m}\n")
             with open(os.path.join(a.out, f"{ds}_{test}_{m}.log"), "w", encoding="utf-8") as lg:
@@ -376,6 +378,7 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=0, help="worker: score only the first N units (0 = the whole test file)")
     ap.add_argument("--limits", nargs="*", default=[], help="orchestrator: model=N, e.g. anofusion=2560")
     ap.add_argument("--out", default=OUT)
+    ap.add_argument("--uamad", default=UAMAD, help="UAM-AD checkpoints of run_v10.py")
     a = ap.parse_args()
     if a.all:
         orchestrate(a)

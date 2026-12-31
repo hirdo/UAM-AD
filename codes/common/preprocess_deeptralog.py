@@ -28,7 +28,7 @@ Sec. 2 for the full rationale and a worked example):
   4. otherwise                                              -> sync (default)
 Only sync edges go into trace_adj; a same-service parent/child pair is
 never an inter-service edge (skipped, self-loops added separately) — same
-convention as preprocess_sn.py's _build_static_adj. Node features
+convention as preprocess_sn.py's call graph. Node features
 (trace_node_features) are computed from ALL spans of that service in the
 trace, exactly like SN's formula — the one deliberate difference from the
 existing pipeline is which edges the encoder's adjacency mask can route
@@ -437,7 +437,7 @@ class DeepTraLogPreprocessor:
         each as sync or async (module docstring rules 1-4) and building:
           sync_adj    [N,N] symmetric 0/1 -- SYNC edges only (the one
                       deliberate change from preprocess_sn.py's
-                      _build_static_adj, which includes every edge)
+                      call graph, which includes every edge)
           async_node  [N,3] [async_out_count, async_in_count, avg_lag],
                       log1p-scaled counts, from ASYNC edges only
           async_adj   [N,N] directed, weighted (log1p(message count) i->j),

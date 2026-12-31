@@ -36,7 +36,6 @@ def build_sessions(sn_data_root, window_sec=30, seed=42):
     dirs = pre._scenario_dirs()
     normal_key = [k for k in dirs if "Normal_Baseline" in k][0]
     others = [k for k in dirs if "Normal_Baseline" not in k]
-    pre._adj = pre._build_static_adj(dirs[normal_key]["trace_dir"])
     pre._build_latency_baseline(dirs[normal_key]["trace_dir"])
     pre._fit_drain3(dirs[normal_key]["log_dir"])
     sessions, windows = [], {}

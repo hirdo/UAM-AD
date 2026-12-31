@@ -149,8 +149,6 @@ def get_best_f1_pred(distance,gt,ratios):
     return best_res,best_pred
 
 class BaseModel(nn.Module):
-    ERR_Z_ONE = 4.0  # norm_sum: z-value of one error span when normals have none (see evaluate_norm_sum)
-
     def __init__(self, device, var_nums, vocab_size=300, data_type="fuse", **kwargs):
         super(BaseModel, self).__init__()
         # Training
@@ -310,14 +308,6 @@ class BaseModel(nn.Module):
                     comps["async_msgs"].extend(
                         torch.expm1(batch_input["async_trace_node_features"][..., 0]).sum(dim=-1)
                         .numpy().reshape(-1).tolist())
-                if self.open_trace and batch_input.get("trace_node_features") is not None:
-                    # (only a model that uses the trace: UAC-AD, open_trace=False, scores log+KPI alone)
-                    # error-span evidence of each step: sum over services of
-                    # call_count * error_rate (col 0 is log1p(count)/10, col 3 the
-                    # error rate); log1p-compressed
-                    tnf = batch_input["trace_node_features"]
-                    n_err = (torch.expm1(tnf[..., 0] * 10.0) * tnf[..., 3]).sum(dim=-1)
-                    comps["trace_err"].extend(torch.log1p(n_err).numpy().reshape(-1).tolist())
                 comps["labels"].extend(batch_input["labels"].cpu().numpy().reshape(-1).tolist())
         return {k: np.array(v) for k, v in comps.items()}
 
@@ -330,60 +320,43 @@ class BaseModel(nn.Module):
         noisiest term decides the ranking and a strong signal in another term
         (sync trace on F13: AUROC 0.97 alone, 0.74 inside the raw sum) is lost.
         Here each term T_k in {log_kpi_loss, trace_dis, trace_dis_async_count,
-        trace_dis_async_order, trace_err} (the ones present; trace_dis_async_count and
-        trace_dis_async_order come from the one async branch, trace_err is log1p of the
-        number of error spans) is standardised with NORMAL-only validation statistics,
-            z_k = max(0, (T_k - median_k) / (p95_k - median_k)),
-        (the async count term within its own message-bearing context, see below)
-        and S = sum_k z_k; the threshold is the val p{val_percentile} of S. No
-        test labels are used anywhere. (Offline comparison on saved checkpoints:
-        T/p95 alone leaves baseline offsets in; an ECDF transform saturates on
-        outliers; L2/max aggregation did not beat the plain sum.)
+        trace_dis_async_order} (the ones present) is standardised with NORMAL-only
+        validation statistics, median and inter-quartile range as in GDN (Deng &
+        Hooi, AAAI 2021, Eq. 12),
+            z_k = max(0, (T_k - median_k) / IQR_k),
+        and S = sum_k z_k, i.e. the non-negative standardised scores are added
+        ("Thresh" with t = 0, Aggarwal & Sathe, SIGKDD Explorations 2015, Sec. 4.3).
+        The threshold is the val p{val_percentile} of S. No test labels are used.
         """
         val = self._score_components(val_loader)
         test = self._score_components(test_loader)
-        keys = [k for k in ("log_kpi_loss", "trace_dis", "trace_dis_async_count", "trace_dis_async_order", "trace_err") if k in val and k in test]
+        keys = [k for k in ("log_kpi_loss", "trace_dis", "trace_dis_async_count", "trace_dis_async_order") if k in val and k in test]
         eps = 1e-8
+        iqr = lambda v: max(float(np.subtract(*np.percentile(v, [75, 25]))), eps)
         med = {k: float(np.median(val[k])) for k in keys}
-        q = {k: max(float(np.percentile(val[k], self.val_percentile)) - med[k], eps) for k in keys}
-        if "trace_err" in keys:
-            # Error-span evidence is a RARE-EVENT term: when (almost) no normal val
-            # trace has an error span, p95 - median is 0 and cannot serve as a
-            # scale. Floor it at log(2)/ERR_Z_ONE, i.e. a single error span counts as
-            # ERR_Z_ONE p95-units -- far outside anything normal. If normals do have
-            # errors, the measured p95 - median is larger and takes over.
-            q["trace_err"] = max(q["trace_err"], np.log(2.0) / self.ERR_Z_ONE)
-            logging.info(f"trace_err term: val median {med['trace_err']:.4f}, scale {q['trace_err']:.4f}; "
-                         f"one error span -> z={np.log(2.0) / q['trace_err']:.1f}")
+        q = {k: iqr(val[k]) for k in keys}
         z = lambda src, k: np.clip((src[k] - med[k]) / q[k], 0, None)
 
-        # The async COUNT term is only defined for traces that exchange async
-        # messages: it is ~0 for the ~91% that do not, and for the ~9% that do its
-        # natural error is orders of magnitude larger. Normalised globally, that small
-        # group (8.7% > 5% of val) sets the p95 of the term and of the summed score
-        # (threshold 4x higher than without it, recall on the message-free majority of
-        # F01/F13 anomalies collapsing), and normal message-bearing traces score
-        # z~2.9. So: z = 0 for traces without messages, and message-bearing traces are
-        # compared with the message-bearing val traces only, with a robust scale
-        # ((p90 - median) * 1.645 / 1.2816, i.e. the Gaussian-equivalent of the p95
-        # convention above but insensitive to the far tail of a ~130-trace sample).
-        ctx = None
-        if "trace_dis_async_count" in keys and "async_msgs" in val and "async_msgs" in test:
+        # The async terms are only defined for traces that exchange async messages (~9%
+        # of DeepTraLog); over all traces their IQR would be 0. So: z = 0 for traces
+        # without messages, and message-bearing traces are compared with the
+        # message-bearing val traces only.
+        async_keys = [k for k in keys if k in ("trace_dis_async_count", "trace_dis_async_order")]
+        ctx = False
+        if async_keys and "async_msgs" in val and "async_msgs" in test:
             vm = val["async_msgs"] >= 0.5
-            if vm.sum() >= 40:
-                vv = val["trace_dis_async_count"][vm]
-                c_med = float(np.median(vv))
-                c_q = max((float(np.percentile(vv, 90)) - c_med) * 1.645 / 1.2816, eps)
-                ctx = (c_med, c_q)
-                logging.info(f"async count term normalised within message-bearing traces: {int(vm.sum())} val entries "
-                             f"({vm.mean():.1%}), median {c_med:.4f}, scale {c_q:.4f}; z=0 without messages")
+            ctx = vm.sum() >= 40
+            if ctx:
+                for k in async_keys:
+                    med[k], q[k] = float(np.median(val[k][vm])), iqr(val[k][vm])
+                logging.info(f"async terms normalised within message-bearing traces: {int(vm.sum())} val entries ({vm.mean():.1%})")
             else:
-                logging.warning(f"only {int(vm.sum())} message-bearing val entries (<40): async count term "
-                                f"falls back to global normalisation")
+                logging.warning(f"only {int(vm.sum())} message-bearing val entries (<40): async terms "
+                                f"fall back to global normalisation")
 
         def z_term(src, k):
-            if k == "trace_dis_async_count" and ctx is not None:
-                return np.where(src["async_msgs"] >= 0.5, np.clip((src[k] - ctx[0]) / ctx[1], 0, None), 0.0)
+            if ctx and k in async_keys:
+                return np.where(src["async_msgs"] >= 0.5, z(src, k), 0.0)
             return z(src, k)
 
         z_val = np.sum([z_term(val, k) for k in keys], axis=0)
@@ -897,10 +870,10 @@ class BaseModel(nn.Module):
                 scores["raw_sum_" + k] = scores.get(k)
                 scores[k] = cal[k]
             logging.info("*** Test F1 {:.4f} P {:.4f} R {:.4f} AUROC {:.4f} AUPRC {:.4f} "
-                         "(norm_sum, val threshold; terms={}, val-median={}, val-p{}-minus-median={})".format(
+                         "(norm_sum, val threshold; terms={}, val-median={}, val-IQR={})".format(
                              cal["f1"], cal["pc"], cal["rc"], cal["auroc"], cal["auprc"],
                              cal["components"], {k: round(v, 4) for k, v in cal["median"].items()},
-                             self.val_percentile, {k: round(v, 4) for k, v in cal["scale_q"].items()}))
+                             {k: round(v, 4) for k, v in cal["scale_q"].items()}))
         else:
             logging.info("*** Test F1 {:.4f} P {:.4f} R {:.4f} AUROC {:.4f} AUPRC {:.4f} (val threshold)".format(
                 scores["f1"], scores["pc"], scores["rc"], scores["auroc"], scores["auprc"]))

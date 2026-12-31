@@ -49,7 +49,8 @@ KPI features (59 total):
 Trace node features per service (5-dim):
   [call_count, avg_dur_us, max_dur_us, error_rate, root_rate]
 
-Static adjacency [12x12]: built from Normal_Baseline traces (bool call graph).
+Call graph [12x12] per window (TraceDAE: one graph per sample): 0/1, undirected,
+diagonal 1, edge = a call between two services inside that window.
 
 Usage:
     python codes/common/preprocess_sn.py \\
@@ -237,7 +238,6 @@ class SNPreprocessor:
         self.trace_dir  = os.path.join(sn_data_root, "trace_data")
 
         self._miner            = None   # Drain3 TemplateMiner fitted on Normal_Baseline
-        self._adj              = None   # Static adjacency [12, 12] from Normal_Baseline
         self._latency_baseline = None   # Tuple(mean[N], std[N]) of avg_dur/1e6 from Normal_Baseline
 
     # ── Helpers ──────────────────────────────────────────────────────────────
@@ -287,40 +287,7 @@ class SNPreprocessor:
             current += delta
         return wins
 
-    # ── Step 1: Build static adjacency from Normal_Baseline ──────────────────
-
-    def _build_static_adj(self, trace_dir: str) -> np.ndarray:
-        """Build boolean adjacency matrix [N, N] from trace spans."""
-        adj = np.zeros((self.num_services, self.num_services), dtype=np.float32)
-        path = os.path.join(trace_dir, "all_traces.csv")
-        if not os.path.exists(path):
-            logging.warning(f"  No all_traces.csv in {trace_dir}, returning zero adj")
-            return adj
-
-        df = pd.read_csv(path, usecols=["span_id", "parent_span_id", "service"])
-        span2svc = dict(zip(df["span_id"], df["service"]))
-
-        for _, row in df.iterrows():
-            child_svc  = row["service"]
-            parent_sid = row["parent_span_id"]
-            if pd.isna(parent_sid):
-                continue
-            parent_svc = span2svc.get(parent_sid)
-            if parent_svc is None or parent_svc == child_svc:
-                continue
-            ci = self.service2idx.get(child_svc,  -1)
-            pi = self.service2idx.get(parent_svc, -1)
-            if ci >= 0 and pi >= 0:
-                adj[pi, ci] = 1.0  # parent → child
-                adj[ci, pi] = 1.0  # undirected
-
-        # Self-loops
-        np.fill_diagonal(adj, 1.0)
-        n_edges = int(adj.sum()) - self.num_services
-        logging.info(f"  Static adj built: {n_edges} edges (symmetric) from {len(df)} spans")
-        return adj
-
-    # ── Step 1b: Build per-service latency baseline from Normal_Baseline ────────
+    # ── Step 1: Build per-service latency baseline from Normal_Baseline ────────
 
     def _build_latency_baseline(self, trace_dir: str) -> None:
         """
@@ -543,25 +510,29 @@ class SNPreprocessor:
         self,
         trace_dir: str,
         win_starts: List[datetime],
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Build [W, N, 6] trace node features.
+        Build [W, N, 6] trace node features and the [W, N, N] call graphs.
         Features per service per window:
           [call_count, avg_dur_us, max_dur_us, error_rate, root_rate, latency_dev]
         latency_dev = z-score of avg_dur vs Normal_Baseline per service.
+        Call graph of a window: 1 between two services when one calls the other in that
+        window (both spans start in it), undirected, diagonal 1.
         """
         W = len(win_starts)
         N = self.num_services
         result = np.zeros((W, N, TRACE_NODE_FEAT_DIM), dtype=np.float32)
+        adj = np.tile(np.eye(N, dtype=np.float32), (W, 1, 1))
 
         path = os.path.join(trace_dir, "all_traces.csv")
         if not os.path.exists(path):
-            return result
+            return result, adj
 
         df = pd.read_csv(
             path,
             usecols=["span_id", "parent_span_id", "service",
                      "start_time", "duration_us", "http_status_code"],
+            dtype={"span_id": str, "parent_span_id": str},
             parse_dates=["start_time"],
         )
         df = df.dropna(subset=["service"])
@@ -588,6 +559,12 @@ class SNPreprocessor:
             if not mask.any():
                 continue
             win_df = df[mask]
+
+            caller = win_df["parent_span_id"].map(
+                win_df.drop_duplicates("span_id").set_index("span_id")["service_idx"])
+            known = caller.notna().values
+            a, b = caller[known].astype(int).values, win_df["service_idx"].values[known]
+            adj[i, a, b] = adj[i, b, a] = 1.0
 
             for svc_idx in range(N):
                 sdf = win_df[win_df["service_idx"] == svc_idx]
@@ -619,7 +596,7 @@ class SNPreprocessor:
             bl_mean, bl_std = self._latency_baseline
             result[:, :, 5] = np.clip((result[:, :, 1] - bl_mean) / bl_std, -10.0, 10.0)
 
-        return result
+        return result, adj
 
     # ── Step 5: Per-window log features ──────────────────────────────────────
 
@@ -777,8 +754,8 @@ class SNPreprocessor:
             self._metric_names = metric_names
             logging.info(f"    KPI features: {len(metric_names)}")
 
-        # Trace node features
-        node_feats = self._build_trace_node_features(trace_dir, win_starts)
+        # Trace node features and call graphs
+        node_feats, adj = self._build_trace_node_features(trace_dir, win_starts)
 
         # Log windows
         win_log_lists = self._load_log_windows(log_dir, win_starts)
@@ -814,7 +791,7 @@ class SNPreprocessor:
                 "seqs":                msgs,
                 "log_features":        log_feat,
                 "trace_node_features": node_feats[i].copy(),   # [N, 5]
-                "trace_adj":           self._adj.copy(),        # [N, N]
+                "trace_adj":           adj[i].copy(),           # [N, N]
                 "_scenario":           scenario_name,           # metadata (not used by model)
                 "_t_start":            t_start,
             }
@@ -837,12 +814,8 @@ class SNPreprocessor:
         logging.info(f"Normal scenario: {normal_key}")
         logging.info(f"Other scenarios ({len(other_keys)}): {other_keys}")
 
-        # Step 1: Build static adjacency from Normal_Baseline
-        logging.info("Step 1: Building static adjacency from Normal_Baseline traces …")
-        self._adj = self._build_static_adj(scenario_dirs[normal_key]["trace_dir"])
-
-        # Step 1b: Build per-service latency baseline from Normal_Baseline traces
-        logging.info("Step 1b: Building latency baseline from Normal_Baseline traces …")
+        # Step 1: Build per-service latency baseline from Normal_Baseline traces
+        logging.info("Step 1: Building latency baseline from Normal_Baseline traces …")
         self._build_latency_baseline(scenario_dirs[normal_key]["trace_dir"])
 
         # Step 2: Fit Drain3 on Normal_Baseline logs

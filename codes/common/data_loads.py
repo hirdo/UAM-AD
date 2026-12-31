@@ -27,6 +27,13 @@ def load_sessions(data_dir, **keywds):  # both log and kpi
     val = pickle.load(open(val_pkl_path, "rb")) if os.path.exists(val_pkl_path) else {}
     return train, unlabel, val, test
 
+def call_graph(adj):
+    """The one graph recipe of every dataset: 0/1, undirected, diagonal 1. The RCAEval pkls store directed call
+    shares; they are left as they are (the competitors read them too) and converted here."""
+    a = np.asarray(adj) > 0
+    return (a | a.T | np.eye(len(a), dtype=bool)).astype(np.float32)
+
+
 class myDataset(Dataset):
     def __init__(self, sessions, window_size=100, test_flag=False):
         self.data = []
@@ -57,6 +64,7 @@ class myDataset(Dataset):
             }
             if self.has_trace:
                 sample['trace_node_features'] = item['trace_node_features']  # [num_services, trace_c]
+                item['trace_adj'] = call_graph(item['trace_adj'])
                 sample['trace_adj'] = item['trace_adj']                      # [num_services, num_services]
             if self.has_async_trace:
                 sample['async_trace_node_features'] = item['async_trace_node_features']  # [num_services, async_c]

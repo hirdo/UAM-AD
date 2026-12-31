@@ -143,20 +143,22 @@ def channel_services(metric_names, service2idx):
     return np.array(out)
 
 
-def standardise_on_val(test, val, percentile=95.0, eps=1e-8):
-    """z = max(0, (x - median_val) / (p95_val - median_val)) per column: the recipe of BaseModel.evaluate_norm_sum."""
+def standardise_on_val(test, val):
+    """z = max(0, (x - median_val) / IQR_val) per column: the recipe of BaseModel.evaluate_norm_sum (GDN Eq. 12, BARO Eq. 3).
+    A column with IQR 0 is divided by 1, as sklearn's RobustScaler does in BARO's released code."""
     med = np.median(val, axis=0)
-    q = np.maximum(np.percentile(val, percentile, axis=0) - med, eps)
+    q = np.subtract(*np.percentile(val, [75, 25], axis=0))
+    q = np.where(q < 10 * np.finfo(q.dtype).eps, 1.0, q)
     return np.clip((test - med) / q, 0.0, None)
 
 
-def service_scores(node_test, node_val, kerr_test, kerr_val, channel_service, percentile=95.0):
+def service_scores(node_test, node_val, kerr_test, kerr_val, channel_service):
     """Per-service scores [rows, N] of the rankings compared in item 10:
     current = raw TraceDAE node score; trace = the same score standardised per node on val;
     kpi = max over the service's own KPI channels of the standardised squared reconstruction error;
     sum = trace + kpi (the design adopted)."""
-    trace_z = standardise_on_val(node_test, node_val, percentile)
-    ke = standardise_on_val(kerr_test, kerr_val, percentile)
+    trace_z = standardise_on_val(node_test, node_val)
+    ke = standardise_on_val(kerr_test, kerr_val)
     kpi_z = np.zeros_like(trace_z)
     for s in range(trace_z.shape[1]):
         cols = channel_service == s
