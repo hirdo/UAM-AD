@@ -144,7 +144,7 @@ def channel_services(metric_names, service2idx):
 
 
 def standardise_on_val(test, val):
-    """z = max(0, (x - median_val) / IQR_val) per column: the recipe of BaseModel.evaluate_norm_sum (GDN Eq. 12, BARO Eq. 3).
+    """z = max(0, (x - median_val) / IQR_val) per column (GDN Eq. 12, BARO Eq. 3). Only a ranking, so no control limit as in BaseModel.evaluate_norm_sum.
     A column with IQR 0 is divided by 1, as sklearn's RobustScaler does in BARO's released code."""
     med = np.median(val, axis=0)
     q = np.subtract(*np.percentile(val, [75, 25], axis=0))

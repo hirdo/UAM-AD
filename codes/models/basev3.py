@@ -321,10 +321,13 @@ class BaseModel(nn.Module):
         (sync trace on F13: AUROC 0.97 alone, 0.74 inside the raw sum) is lost.
         Here each term T_k in {log_kpi_loss, trace_dis, trace_dis_async_count,
         trace_dis_async_order} (the ones present) is standardised with NORMAL-only
-        validation statistics, median and inter-quartile range as in GDN (Deng &
-        Hooi, AAAI 2021, Eq. 12),
-            z_k = max(0, (T_k - median_k) / IQR_k),
-        and S = sum_k z_k, i.e. the non-negative standardised scores are added
+        validation statistics,
+            z_k = max(0, (T_k - median_k) / (p95_k - median_k)),
+        centred on the median as in GDN (Deng & Hooi, AAAI 2021) and divided by the
+        term's own control limit, as in the combined index of Yue & Qin (Ind. Eng.
+        Chem. Res. 40(20), 2001): z_k = 1 means that the term alone just reaches its
+        alarm level, also when the terms have tails of different length.
+        S = sum_k z_k, i.e. the non-negative standardised scores are added
         ("Thresh" with t = 0, Aggarwal & Sathe, SIGKDD Explorations 2015, Sec. 4.3).
         The threshold is the val p{val_percentile} of S. No test labels are used.
         """
@@ -332,13 +335,13 @@ class BaseModel(nn.Module):
         test = self._score_components(test_loader)
         keys = [k for k in ("log_kpi_loss", "trace_dis", "trace_dis_async_count", "trace_dis_async_order") if k in val and k in test]
         eps = 1e-8
-        iqr = lambda v: max(float(np.subtract(*np.percentile(v, [75, 25]))), eps)
+        scale = lambda v: max(float(np.percentile(v, 95) - np.median(v)), eps)
         med = {k: float(np.median(val[k])) for k in keys}
-        q = {k: iqr(val[k]) for k in keys}
+        q = {k: scale(val[k]) for k in keys}
         z = lambda src, k: np.clip((src[k] - med[k]) / q[k], 0, None)
 
         # The async terms are only defined for traces that exchange async messages (~9%
-        # of DeepTraLog); over all traces their IQR would be 0. So: z = 0 for traces
+        # of DeepTraLog); over all traces their scale would be 0. So: z = 0 for traces
         # without messages, and message-bearing traces are compared with the
         # message-bearing val traces only.
         async_keys = [k for k in keys if k in ("trace_dis_async_count", "trace_dis_async_order")]
@@ -348,7 +351,7 @@ class BaseModel(nn.Module):
             ctx = vm.sum() >= 40
             if ctx:
                 for k in async_keys:
-                    med[k], q[k] = float(np.median(val[k][vm])), iqr(val[k][vm])
+                    med[k], q[k] = float(np.median(val[k][vm])), scale(val[k][vm])
                 logging.info(f"async terms normalised within message-bearing traces: {int(vm.sum())} val entries ({vm.mean():.1%})")
             else:
                 logging.warning(f"only {int(vm.sum())} message-bearing val entries (<40): async terms "
@@ -870,7 +873,7 @@ class BaseModel(nn.Module):
                 scores["raw_sum_" + k] = scores.get(k)
                 scores[k] = cal[k]
             logging.info("*** Test F1 {:.4f} P {:.4f} R {:.4f} AUROC {:.4f} AUPRC {:.4f} "
-                         "(norm_sum, val threshold; terms={}, val-median={}, val-IQR={})".format(
+                         "(norm_sum, val threshold; terms={}, val-median={}, val-(p95-median)={})".format(
                              cal["f1"], cal["pc"], cal["rc"], cal["auroc"], cal["auprc"],
                              cal["components"], {k: round(v, 4) for k, v in cal["median"].items()},
                              {k: round(v, 4) for k, v in cal["scale_q"].items()}))

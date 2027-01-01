@@ -105,7 +105,7 @@ parser.add_argument("--score_rule", default="raw_sum", choices=["raw_sum", "norm
                     help="raw_sum (default, original behaviour): anomaly score = fusion_loss, threshold = "
                          "val percentile of it. norm_sum: one fused score, but log_kpi_loss / trace_dis / "
                          "trace_dis_async_count (those present) are each standardised with normal-only val "
-                         "statistics, z=max(0,(T-median)/IQR), before being summed; threshold = "
+                         "statistics, z=max(0,(T-median)/(p95-median)), before being summed; threshold = "
                          "val percentile of the sum. Replaces the primary f1/pc/rc/auroc/auprc "
                          "(raw numbers kept as raw_sum_*). Use it for BOTH the sync-only and the "
                          "sync+async run of a comparison.")
