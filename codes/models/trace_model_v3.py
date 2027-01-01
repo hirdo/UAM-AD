@@ -83,14 +83,32 @@ class TraceEncoder(nn.Module):
         return z
 
 
+class GraphConvLayer(nn.Module):
+    """Graph convolution of the MolGAN discriminator (De Cao & Kipf 2018, Eq. 5), one edge type.
+
+    A neighbour counts in proportion to its cell of adj, so the rebuilt graph (cells in
+    (0, 1)) sends a gradient back to the Trace Decoder; GATLayer uses adj only as a mask.
+    """
+
+    def __init__(self, in_features, out_features, dropout=0.1):
+        super(GraphConvLayer, self).__init__()
+        self.self_proj = nn.Linear(in_features, out_features)
+        self.nbr_proj = nn.Linear(in_features, out_features)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x, adj):
+        nbr = torch.bmm(adj, self.nbr_proj(x)) / adj.shape[-1]
+        return self.dropout(torch.tanh(self.self_proj(x) + nbr))
+
+
 class TraceEncoder_low(nn.Module):
-    """Lightweight GAT encoder used in the Discriminator."""
+    """Lightweight graph encoder used in the Discriminator."""
 
     def __init__(self, device, **kwargs):
         super(TraceEncoder_low, self).__init__()
         dropout = kwargs.get("trace_dropout", 0.1)
         self.input_proj = nn.Linear(kwargs["trace_c"], kwargs["hidden_size"])
-        self.gat = GATLayer(kwargs["hidden_size"], kwargs["hidden_size"], dropout=dropout)
+        self.conv = GraphConvLayer(kwargs["hidden_size"], kwargs["hidden_size"], dropout=dropout)
 
     def forward(self, x, adj):
         """
@@ -101,7 +119,7 @@ class TraceEncoder_low(nn.Module):
             z: [B, N, hidden_size]
         """
         z = F.relu(self.input_proj(x))
-        z = self.gat(z, adj)
+        z = self.conv(z, adj)
         return z
 
 
@@ -161,8 +179,10 @@ class TraceModel(nn.Module):
         z = self.encoder(x, adj)                                    # [B, N, H]
 
         # ── Structural decoder ────────────────────────────────────────────────
-        adj_hat = torch.sigmoid(torch.bmm(z, z.transpose(1, 2)))   # [B, N, N]
-        loss_struct_raw = F.binary_cross_entropy(adj_hat, adj, reduction='none')  # [B, N, N]
+        # BCE is taken on the logits: same formula, but a cell whose sigmoid rounds to exactly 1.0 still gets a gradient
+        adj_logits = torch.bmm(z, z.transpose(1, 2))                # [B, N, N]
+        adj_hat = torch.sigmoid(adj_logits)                         # [B, N, N]
+        loss_struct_raw = F.binary_cross_entropy_with_logits(adj_logits, adj, reduction='none')  # [B, N, N]
         loss_struct = loss_struct_raw.mean(dim=[-2, -1])            # [B]
         # Per-node structural residual: row i = ‖A_i − Â_i‖ (TraceDAE Eq. 14 "A_i" term)
         loss_struct_per_node = loss_struct_raw.mean(dim=-1)         # [B, N]
@@ -179,9 +199,8 @@ class TraceModel(nn.Module):
         loss_latency = loss_latency_per_node.mean(dim=-1)           # [B]
 
         # error_rate (col 3) — BCE: both in [0,1]
-        err_hat = torch.sigmoid(feats_hat[:, :, self.COL_ERROR_RATE])
-        loss_error_per_node = F.binary_cross_entropy(
-            err_hat,
+        loss_error_per_node = F.binary_cross_entropy_with_logits(
+            feats_hat[:, :, self.COL_ERROR_RATE],
             x[:, :, self.COL_ERROR_RATE].clamp(0.0, 1.0),
             reduction='none',
         )                                                           # [B, N]

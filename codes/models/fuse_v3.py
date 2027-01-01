@@ -258,9 +258,8 @@ class MultiDiscriminator(nn.Module):
         self.decoder3     = nn.Linear(_W * _H, 2)   # log classifier
         self.decoder4     = nn.Linear(_W * _H, 2)   # kpi classifier
         if self.open_trace:
-            self.decoder5 = nn.Linear(_W * _H, 2)   # structural trace classifier
-            # CHANGE 7: attribute head — discriminate on error_rate & latency_dev
-            # Input: mean over N services of feats_hat[:,:,[3,5]] → [B*W, 2]
+            self.decoder5 = nn.Linear(_H, 2)        # structural trace classifier, one decision per service
+            # CHANGE 7: attribute head — discriminate on error_rate & latency_dev of each service
             self.attr_classifier = nn.Sequential(
                 nn.Linear(2, _H),
                 nn.ReLU(),
@@ -321,11 +320,23 @@ class MultiDiscriminator(nn.Module):
             return input_dict["trace_node_features"], input_dict["trace_adj"]
         return None, None
 
-    def _get_fake_trace_adj(self, input_dict, res_set):
-        """Return adj_hat [B,W,N,N] for the FAKE pass (from Structure AE output)."""
-        if self.open_trace and "adj_hat" in res_set:
-            return res_set["adj_hat"]   # [B, W, N, N]
-        return None
+    def _trace_features(self, x, adj, attr):
+        """What the two trace heads extract, one row per service: structure [B*W*N, H] and attributes [B*W*N, H]."""
+        B, W, N, C = x.shape
+        z = self.encoder.trace_encoder(x.reshape(B * W, N, C), adj.reshape(B * W, N, N))
+        return z.reshape(B * W * N, -1), self.attr_classifier[:2](attr.reshape(B * W * N, 2))
+
+    def _trace_real_fake(self, input_dict, res_set):
+        """Features of the REAL trace and of the trace rebuilt by the Trace Decoder (FAKE)."""
+        x, adj = self._get_real_trace_inputs(input_dict)
+        f = res_set["feats_hat"]                                                      # [B, W, N, 2]: logit of error_rate, latency_dev
+        attr_fake = torch.stack([torch.sigmoid(f[..., 0]), f[..., 1]], dim=-1)
+        return (self._trace_features(x, adj, x[:, :, :, [3, 5]]),
+                self._trace_features(x, res_set["adj_hat"], attr_fake))
+
+    def _trace_deceive(self, real, fake):
+        """Trace part of L_ag, as for log and metric: MSE between the features of the real and of the rebuilt data."""
+        return self.criterion2(real[0], fake[0]) + self.criterion2(real[1], fake[1])
 
     def get_loss_old(self, input_dict, res_set, flag=False):
         log_x          = input_dict["log_features"]
@@ -364,6 +375,8 @@ class MultiDiscriminator(nn.Module):
         y2 = torch.zeros_like(pred).mean(dim=-1).type(torch.LongTensor).to(pred.device)
         loss = self.criterion(pred, y1) + self.criterion(pred_fake, y2)
         deceive_loss = self.criterion2(concate_feature, concate_feature_fake)
+        if self.open_trace:
+            deceive_loss = deceive_loss + self._trace_deceive(*self._trace_real_fake(input_dict, res_set))
         return {"loss": loss, "deceive_loss": deceive_loss}
 
     def get_loss(self, input_dict, res_set, flag=False):
@@ -373,17 +386,11 @@ class MultiDiscriminator(nn.Module):
         kpi_x_fake = res_set["output"][1]
         b, _, _    = kpi_x.shape
 
-        # REAL: dùng trace_adj thật
-        trace_nodes, trace_adj = self._get_real_trace_inputs(input_dict)
-        kpi_re, log_re, concate_feature, trace_re = self.encoder(
-            log_x, kpi_x, trace_nodes, trace_adj)
+        kpi_re, log_re, _, _ = self.encoder(log_x, kpi_x)
         pred_log = self.decoder3(log_re.reshape(b, -1))
         pred_kpi = self.decoder4(kpi_re.reshape(b, -1))
 
-        # CHANGE 5: FAKE dùng adj_hat từ Structure AE thay vì trace_adj
-        adj_hat_4d = self._get_fake_trace_adj(input_dict, res_set)
-        kpi_re_fake, log_re_fake, concate_feature_fake, trace_re_fake = self.encoder(
-            log_x_fake, kpi_x_fake, trace_nodes, adj_hat_4d)
+        kpi_re_fake, log_re_fake, _, _ = self.encoder(log_x_fake, kpi_x_fake)
         pred_log_fake = self.decoder3(log_re_fake.reshape(b, -1))
         pred_kpi_fake = self.decoder4(kpi_re_fake.reshape(b, -1))
 
@@ -392,46 +399,17 @@ class MultiDiscriminator(nn.Module):
 
         loss = (self.criterion(pred_kpi,      y1) + self.criterion(pred_kpi_fake, y2) +
                 self.criterion(pred_log,      y1) + self.criterion(pred_log_fake, y2))
-
-        # Trace discrimination: giờ trace_re ≠ trace_re_fake (adj khác nhau)
-        if trace_re is not None and trace_re_fake is not None:
-            pred_trace      = self.decoder5(trace_re.reshape(b, -1))
-            pred_trace_fake = self.decoder5(trace_re_fake.reshape(b, -1))
-            loss = loss + self.criterion(pred_trace, y1) + self.criterion(pred_trace_fake, y2)
-
         deceive_loss = self.criterion2(kpi_re, kpi_re_fake) + self.criterion2(log_re, log_re_fake)
-        if trace_re is not None and trace_re_fake is not None:
-            deceive_loss = deceive_loss + self.criterion2(trace_re, trace_re_fake)
 
-        # CHANGE 7: Attribute trace discrimination — error_rate (col 3) & latency_dev (col 5)
-        # REAL: ground-truth node attributes | FAKE: reconstructed by attribute decoder
-        if (self.open_trace
-                and trace_nodes is not None
-                and "feats_hat" in res_set
-                and res_set["feats_hat"] is not None):
-            feats_hat_4d = res_set["feats_hat"]          # [B, W, N, 2]
-            W = feats_hat_4d.shape[1]
-
-            # mean over N services → [B, W, 2] → [B*W, 2]
-            attr_real = (trace_nodes[:, :, :, [3, 5]]    # [B, W, N, 2]
-                         .mean(dim=2)                    # [B, W, 2]
-                         .reshape(b * W, 2))             # [B*W, 2]
-            attr_fake = (feats_hat_4d
-                         .mean(dim=2)                    # [B, W, 2]
-                         .reshape(b * W, 2))             # [B*W, 2]
-
-            # logits → BCEWithLogitsLoss (numerically stable, no manual sigmoid)
-            logits_real = self.attr_classifier(attr_real)   # [B*W, 1]
-            logits_fake = self.attr_classifier(attr_fake)   # [B*W, 1]
-
-            attr_disc_loss = (
-                F.binary_cross_entropy_with_logits(logits_real, torch.ones_like(logits_real)) +
-                F.binary_cross_entropy_with_logits(logits_fake, torch.zeros_like(logits_fake))
-            )
-            attr_deceive_loss = self.criterion2(logits_real, logits_fake)
-
-            loss         = loss + attr_disc_loss
-            deceive_loss = deceive_loss + attr_deceive_loss
+        # Trace heads (CHANGE 5 structure, CHANGE 7 attributes): one real/rebuilt decision per service
+        if self.open_trace:
+            real, fake = self._trace_real_fake(input_dict, res_set)
+            one = torch.ones(real[0].shape[0], dtype=torch.long, device=real[0].device)
+            logits_real, logits_fake = self.attr_classifier[2](real[1]), self.attr_classifier[2](fake[1])
+            loss = (loss + self.criterion(self.decoder5(real[0]), one) + self.criterion(self.decoder5(fake[0]), one * 0)
+                    + F.binary_cross_entropy_with_logits(logits_real, torch.ones_like(logits_real))
+                    + F.binary_cross_entropy_with_logits(logits_fake, torch.zeros_like(logits_fake)))
+            deceive_loss = deceive_loss + self._trace_deceive(real, fake)
 
         # CHANGE 10: async branch. REAL: the async graph of the trace | FAKE: the message-count
         # adjacency / node attributes reconstructed by the async autoencoder.
