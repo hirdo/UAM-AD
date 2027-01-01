@@ -49,8 +49,8 @@ KPI features (59 total):
 Trace node features per service (5-dim):
   [call_count, avg_dur_us, max_dur_us, error_rate, root_rate]
 
-Call graph [12x12] per window (TraceDAE: one graph per sample): 0/1, undirected,
-diagonal 1, edge = a call between two services inside that window.
+Call graph [12x12] per window (TraceDAE: one graph per sample): 0/1, directed
+(row = caller, column = callee), diagonal 1, edge = a call inside that window.
 
 Usage:
     python codes/common/preprocess_sn.py \\
@@ -516,8 +516,8 @@ class SNPreprocessor:
         Features per service per window:
           [call_count, avg_dur_us, max_dur_us, error_rate, root_rate, latency_dev]
         latency_dev = z-score of avg_dur vs Normal_Baseline per service.
-        Call graph of a window: 1 between two services when one calls the other in that
-        window (both spans start in it), undirected, diagonal 1.
+        Call graph of a window: cell (i, j) is 1 when service i calls service j in that
+        window (both spans start in it), directed, diagonal 1.
         """
         W = len(win_starts)
         N = self.num_services
@@ -564,7 +564,7 @@ class SNPreprocessor:
                 win_df.drop_duplicates("span_id").set_index("span_id")["service_idx"])
             known = caller.notna().values
             a, b = caller[known].astype(int).values, win_df["service_idx"].values[known]
-            adj[i, a, b] = adj[i, b, a] = 1.0
+            adj[i, a, b] = 1.0
 
             for svc_idx in range(N):
                 sdf = win_df[win_df["service_idx"] == svc_idx]

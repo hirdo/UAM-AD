@@ -59,10 +59,12 @@ def compare_sn(old, new):
         changed += sum(not np.array_equal(a[k]["trace_adj"], b[k]["trace_adj"]) for k in a)
     graphs = [g["trace_adj"] for g in pickle.load(open(os.path.join(new, "train.pkl"), "rb")).values()]
     for g in graphs:
-        assert np.array_equal(g, g.T) and set(np.unique(g)) <= {0.0, 1.0} and (np.diag(g) == 1).all()
+        assert set(np.unique(g)) <= {0.0, 1.0} and (np.diag(g) == 1).all()
+    assert any(not np.array_equal(g, g.T) for g in graphs), "the new graphs are not directed"
     # the old data hold one graph from all Normal_Baseline traces, the train windows are cut from the same traces: together they must give (nearly) the same edges
     static, union = next(iter(pickle.load(open(os.path.join(old, "train.pkl"), "rb")).values()))["trace_adj"], np.max(graphs, axis=0)
-    n_edges = lambda g: int((g.sum() - len(g)) / 2)
+    union = np.maximum(union, union.T)   # the old graph has no direction
+    n_edges = lambda g: int((np.maximum(g, g.T).sum() - len(g)) / 2)   # pairs of services that call each other
     assert (union <= static).all() and n_edges(union) >= 0.9 * n_edges(static), f"train graphs together have {n_edges(union)} edges, the old static graph {n_edges(static)}"
     return (f"{total} windows equal except the graph; graph changed in {changed}; edges per train window {min(map(n_edges, graphs))}..{max(map(n_edges, graphs))}, "
             f"together {n_edges(union)}, old static graph {n_edges(static)}")

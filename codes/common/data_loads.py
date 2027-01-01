@@ -67,10 +67,10 @@ def normalize_trace(train, unlabel, val, test, dataset):
             s["trace_node_features"] = np.clip(x, -TRACE_CLIP, TRACE_CLIP).astype(np.float32)
 
 def call_graph(adj):
-    """The one graph recipe of every dataset: 0/1, undirected, diagonal 1. The RCAEval pkls store directed call
-    shares; they are left as they are (the competitors read them too) and converted here."""
+    """The one graph recipe of every dataset: 0/1, directed (row = caller, column = callee), diagonal 1. The RCAEval pkls
+    store call shares; they are left as they are (the competitors read them too) and converted here."""
     a = np.asarray(adj) > 0
-    return (a | a.T | np.eye(len(a), dtype=bool)).astype(np.float32)
+    return (a | np.eye(len(a), dtype=bool)).astype(np.float32)
 
 
 class myDataset(Dataset):

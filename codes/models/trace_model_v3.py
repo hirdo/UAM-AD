@@ -127,7 +127,10 @@ class TraceModel(nn.Module):
     """Structure + Attribute Autoencoder for trace data.
 
     Encoder: two-layer GAT → node embeddings ZV.
-    Structural decoder:  A_hat = sigmoid(ZV * ZV^T)  (equation 7 in TraceDAE).
+    Structural decoder:  A_hat = sigmoid(ZS * ZT^T), with ZV = [ZS, ZT]: the first half of a service's
+                         embedding is its role as caller, the second half its role as callee (source/target
+                         vectors, Salha et al. 2019, Sec. 2.6). TraceDAE's sigmoid(ZV * ZV^T) (equation 7)
+                         gives i->j and j->i the same value.
     Attribute decoder:   X_hat = Linear(ZV) → reconstruct latency_dev and error_rate.
 
     Combined anomaly score (trace_dis):
@@ -168,7 +171,7 @@ class TraceModel(nn.Module):
         """
         Args:
             x:   [B, N, trace_c]
-            adj: [B, N, N]         binary adjacency (ground-truth structure)
+            adj: [B, N, N]         binary adjacency (ground-truth structure), row = caller, column = callee
         Returns:
             z:           [B, N, hidden_size]  node embeddings
             adj_hat:     [B, N, N]            reconstructed adjacency
@@ -180,7 +183,8 @@ class TraceModel(nn.Module):
 
         # ── Structural decoder ────────────────────────────────────────────────
         # BCE is taken on the logits: same formula, but a cell whose sigmoid rounds to exactly 1.0 still gets a gradient
-        adj_logits = torch.bmm(z, z.transpose(1, 2))                # [B, N, N]
+        z_src, z_dst = z.chunk(2, dim=-1)                           # [B, N, H/2] each
+        adj_logits = torch.bmm(z_src, z_dst.transpose(1, 2))        # [B, N, N]
         adj_hat = torch.sigmoid(adj_logits)                         # [B, N, N]
         loss_struct_raw = F.binary_cross_entropy_with_logits(adj_logits, adj, reduction='none')  # [B, N, N]
         loss_struct = loss_struct_raw.mean(dim=[-2, -1])            # [B]
