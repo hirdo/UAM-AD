@@ -13,6 +13,7 @@ oracle F1 is given in both definitions (point-adjusted = BaseModel.evaluate, ord
 UAM-AD also gets HR@1/3/5 on ALL anomalous test samples with a known injected service (ART's convention) for four rankings: the raw TraceDAE node score
 (the previous design), the same score standardised per node on val, the service's KPI channels standardised on val (max over channels), and their sum (adopted).
 The per-sample terms (T1 = log_kpi_loss, T2 = trace_dis, labels; val and test) are kept in seed<k>.npz.
+The per-node trace errors and per-channel KPI errors behind the service ranking are kept in rca_seed<k>.npz.
 SN is not re-ordered (its test files carry no time information).
 
 Usage:
@@ -169,6 +170,7 @@ def worker(a):
                     pred = adjustment_decision([1 if v > thr else 0 for v in loss], true)
                     best = max(best, f1_score(true, pred))
                 out["oracle_f1"] = float(best)
+            os.makedirs(os.path.dirname(out_path(a.out_dir, a.dataset, name, a.scenario, seed)), exist_ok=True)
             if name == "uamad" and nt is not None:
                 rows = [r for r in np.where(y == 1)[0]]
                 gt = [parse_injected_service(idx2id.get(int(r)), a.dataset, scen_name, 1) for r in rows]
@@ -177,9 +179,10 @@ def worker(a):
                     sel = np.array([rows[i] for i in keep])
                     gt_idx = np.array([s2i[gt[i]] for i in keep])
                     sc = service_scores(nt[sel], nv, kt[sel], kv, ch_svc)
+                    np.savez_compressed(os.path.join(os.path.dirname(out_path(a.out_dir, a.dataset, name, a.scenario, seed)), f"rca_seed{seed}.npz"),
+                                        node_test=nt[sel], node_val=nv, kerr_test=kt[sel], kerr_val=kv, channel_service=ch_svc, gt_idx=gt_idx)
                     out["rca"] = {k: hit_rates(v, gt_idx) for k, v in sc.items()} | {"n_scored": int(len(sel)), "mapped_kpi_channels": int((ch_svc >= 0).sum())}
             out["elapsed_s"] = time.time() - t0
-            os.makedirs(os.path.dirname(out_path(a.out_dir, a.dataset, name, a.scenario, seed)), exist_ok=True)
             np.savez_compressed(out_path(a.out_dir, a.dataset, name, a.scenario, seed)[:-5] + ".npz",
                                 **{f"{sp}_{k}": c[k] for sp, c in (("val", cv), ("test", ct)) for k in ("log_kpi_loss", "trace_dis", "labels") if k in c})
             json.dump(out, open(out_path(a.out_dir, a.dataset, name, a.scenario, seed), "w"), indent=1)

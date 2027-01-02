@@ -1,6 +1,6 @@
 {
   "_note": "Frozen 2026-10-14 before Phase 3. Shared by UAM-AD and UAC-AD. Do not change after seeing final results.",
-  "_note_v10": "2026-12-31, before the v10 runs (run_v10.py): the gate is removed (trace_fusion concat instead of gate_lambda / gate_delta_lr_mult), every dataset uses one call graph per sample, norm_sum divides by the IQR. Every other value is unchanged. The gated settings are in commit 974f647.",
+  "_note_v10": "2026-12-31, before the v10 runs (run_v10.py): the gate is removed (trace_fusion concat instead of gate_lambda / gate_delta_lr_mult), every dataset uses one call graph per sample, norm_sum and the service score divide by p95 - median (changed 2027-01-01 and 2027-01-02, no retraining). Every other value is unchanged. The gated settings are in commit 974f647.",
   "shared": {
     "seeds": [0, 1, 2, 3, 4],
     "run_start": 0,
